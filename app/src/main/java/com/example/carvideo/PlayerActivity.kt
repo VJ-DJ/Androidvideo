@@ -1,9 +1,18 @@
 package com.example.carvideo
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.location.LocationListener
+import android.location.LocationManager
 import android.media.MediaDrm
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
@@ -17,7 +26,9 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import java.util.UUID
 
 class PlayerActivity : AppCompatActivity() {
@@ -26,8 +37,40 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var topBar: View
     private lateinit var handle: View
     private lateinit var fullscreenContainer: FrameLayout
+    private lateinit var lockView: TextView
+    private lateinit var locationManager: LocationManager
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+
+    // ---- Speed lock state ----
+    private val ui = Handler(Looper.getMainLooper())
+    private var moving = true                 // fail safe: locked until we know the car is parked
+    private var lastFixMs = 0L
+    private var resumeUrl: String? = null
+    private val lockSpeedMs = 22.22f            // ~7 km/h: lock above this (m/s)
+    private val unlockSpeedMs = 19.44f          // ~3.6 km/h: unlock below this (m/s)
+
+    private val locationPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) { applyLock("Waiting for GPS fix..."); startLocation() }
+            else applyLock("Location permission needed\nAllow it so the app can tell you are parked.")
+        }
+
+    private val locListener = LocationListener { loc ->
+        lastFixMs = System.currentTimeMillis()
+        val speed = if (loc.hasSpeed()) loc.speed else 0f
+        if (!moving && speed > lockSpeedMs) applyLock("Vehicle is moving\nVideo is locked until you park.")
+        else if (moving && speed < unlockSpeedMs) releaseLock()
+    }
+
+    // If GPS goes silent, stay safe and lock
+    private val watchdog = object : Runnable {
+        override fun run() {
+            if (!moving && System.currentTimeMillis() - lastFixMs > 10_000)
+                applyLock("GPS signal lost\nVideo is locked.")
+            ui.postDelayed(this, 3000)
+        }
+    }
 
     private val widevineUuid = UUID(-0x121074568629b532L, -0x5c37d8232ae2de13L)
     private val hideBar = Runnable { setBarVisible(false) }
@@ -46,6 +89,7 @@ class PlayerActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_player)
+        locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
 
         webView = findViewById(R.id.webView)
         topBar = findViewById(R.id.topBar)
@@ -68,12 +112,63 @@ class PlayerActivity : AppCompatActivity() {
 
         findViewById<TextView>(R.id.drmInfo).text = widevineInfo()
         setupWebView()
+        setupLockOverlay()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() = goBack()
         })
 
-        webView.loadUrl(savedInstanceState?.getString("url") ?: "https://www.netflix.com/")
+        // Nothing loads until the car is confirmed parked
+        resumeUrl = savedInstanceState?.getString("url") ?: "https://www.netflix.com/"
+        applyLock("Waiting for GPS fix...")
+        startLocation()
+    }
+
+    // ---------- Speed lock ----------
+    private fun setupLockOverlay() {
+        lockView = TextView(this).apply {
+            setBackgroundColor(Color.parseColor("#B00020"))
+            setTextColor(Color.WHITE)
+            textSize = 28f
+            gravity = Gravity.CENTER
+            setPadding(48, 48, 48, 48)
+            isClickable = true            // swallows every touch while locked
+            elevation = 100f
+        }
+        addContentView(
+            lockView,
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startLocation() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            applyLock("Location permission needed\nAllow it so the app can tell you are parked.")
+            locationPermission.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+            return
+        }
+        locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, locListener)
+        ui.removeCallbacks(watchdog)
+        ui.postDelayed(watchdog, 3000)
+    }
+
+    private fun applyLock(message: String) {
+        moving = true
+        lockView.text = message
+        lockView.visibility = View.VISIBLE
+        if (customView != null) webView.webChromeClient?.onHideCustomView()
+        webView.url?.takeIf { it != "about:blank" }?.let { resumeUrl = it }
+        webView.evaluateJavascript("document.querySelectorAll('video,audio').forEach(m=>m.pause());", null)
+        webView.loadUrl("about:blank")
+    }
+
+    private fun releaseLock() {
+        moving = false
+        lockView.visibility = View.GONE
+        webView.loadUrl(resumeUrl ?: "https://www.netflix.com/")
     }
 
     private fun setBarVisible(visible: Boolean) {
@@ -85,6 +180,7 @@ class PlayerActivity : AppCompatActivity() {
 
     /** A real key event counts as a user gesture, so the page allows the fullscreen request. */
     private fun sendFullscreenHotkey() {
+        if (moving) return
         webView.requestFocus()
         val t = SystemClock.uptimeMillis()
         webView.dispatchKeyEvent(KeyEvent(t, t, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_F, 0))
@@ -131,7 +227,7 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             override fun onShowCustomView(view: View, callback: CustomViewCallback) {
-                if (customView != null) {
+                if (customView != null || moving) {
                     callback.onCustomViewHidden()
                     return
                 }
@@ -198,10 +294,12 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putString("url", webView.url)
+        outState.putString("url", webView.url?.takeIf { it != "about:blank" } ?: resumeUrl)
     }
 
     override fun onDestroy() {
+        ui.removeCallbacksAndMessages(null)
+        locationManager.removeUpdates(locListener)
         topBar.removeCallbacks(hideBar)
         (webView.parent as? ViewGroup)?.removeView(webView)
         webView.destroy()
