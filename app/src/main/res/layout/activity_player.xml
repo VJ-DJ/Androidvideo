@@ -5,60 +5,59 @@
     android:layout_height="match_parent"
     android:background="#000000">
 
-    <LinearLayout
+    <WebView
+        android:id="@+id/webView"
         android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:orientation="vertical">
+        android:layout_height="match_parent" />
 
-        <LinearLayout
-            android:id="@+id/topBar"
-            android:layout_width="match_parent"
-            android:layout_height="56dp"
-            android:background="#202020"
-            android:gravity="center_vertical"
-            android:orientation="horizontal"
-            android:paddingHorizontal="8dp">
+    <!-- Hidden by default; appears when the handle is tapped -->
+    <LinearLayout
+        android:id="@+id/topBar"
+        android:layout_width="match_parent"
+        android:layout_height="56dp"
+        android:layout_gravity="top"
+        android:background="#CC202020"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="8dp"
+        android:visibility="gone">
 
-            <Button
-                android:id="@+id/btnBack"
-                android:layout_width="wrap_content"
-                android:layout_height="match_parent"
-                android:text="Back" />
+        <Button android:id="@+id/btnBack" android:layout_width="wrap_content"
+            android:layout_height="match_parent" android:text="Back" />
+        <Button android:id="@+id/btnReload" android:layout_width="wrap_content"
+            android:layout_height="match_parent" android:text="Reload" />
+        <Button android:id="@+id/btnNetflix" android:layout_width="wrap_content"
+            android:layout_height="match_parent" android:text="Netflix" />
+        <Button android:id="@+id/btnYoutube" android:layout_width="wrap_content"
+            android:layout_height="match_parent" android:text="YouTube" />
+        <Button android:id="@+id/btnFull" android:layout_width="wrap_content"
+            android:layout_height="match_parent" android:text="Full" />
 
-            <Button
-                android:id="@+id/btnReload"
-                android:layout_width="wrap_content"
-                android:layout_height="match_parent"
-                android:text="Reload" />
-
-            <Button
-                android:id="@+id/btnNetflix"
-                android:layout_width="wrap_content"
-                android:layout_height="match_parent"
-                android:text="Netflix" />
-
-            <Button
-                android:id="@+id/btnYoutube"
-                android:layout_width="wrap_content"
-                android:layout_height="match_parent"
-                android:text="YouTube" />
-
-            <TextView
-                android:id="@+id/drmInfo"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:gravity="end"
-                android:textColor="#BBBBBB"
-                android:textSize="12sp" />
-        </LinearLayout>
-
-        <WebView
-            android:id="@+id/webView"
-            android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_weight="1" />
+        <TextView
+            android:id="@+id/drmInfo"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:gravity="end"
+            android:textColor="#BBBBBB"
+            android:textSize="12sp" />
     </LinearLayout>
+
+    <!-- Thin pill handle: tap to show the bar -->
+    <FrameLayout
+        android:id="@+id/handle"
+        android:layout_width="140dp"
+        android:layout_height="32dp"
+        android:layout_gravity="top|center_horizontal"
+        android:clickable="true"
+        android:focusable="true">
+        <View
+            android:layout_width="64dp"
+            android:layout_height="5dp"
+            android:layout_gravity="center"
+            android:alpha="0.45"
+            android:background="#FFFFFF" />
+    </FrameLayout>
 
     <FrameLayout
         android:id="@+id/fullscreenContainer"
