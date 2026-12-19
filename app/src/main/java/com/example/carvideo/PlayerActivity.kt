@@ -18,7 +18,6 @@ import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import java.util.UUID
-import android.view.WindowManager
 
 class PlayerActivity : AppCompatActivity() {
 
@@ -27,8 +26,6 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var fullscreenContainer: FrameLayout
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
-	private var previousSystemUiVisibility = 0
-	private var wasFullscreenBeforeVideo = false
 
     private val widevineUuid = UUID(-0x121074568629b532L, -0x5c37d8232ae2de13L)
 
@@ -95,72 +92,30 @@ class PlayerActivity : AppCompatActivity() {
                 }
             }
 
-            override fun onShowCustomView(
-				view: View,
-				callback: WebChromeClient.CustomViewCallback
-			) {
-				if (customView != null) {
-					callback.onCustomViewHidden()
-					return
-				}
-
-				customView = view
-				customViewCallback = callback
-
-				// Save the existing window configuration
-				previousSystemUiVisibility =
-					window.decorView.systemUiVisibility
-
-				wasFullscreenBeforeVideo =
-					window.attributes.flags and
-					WindowManager.LayoutParams.FLAG_FULLSCREEN != 0
-
-				// Hide status bar
-				window.addFlags(
-					WindowManager.LayoutParams.FLAG_FULLSCREEN
-				)
-
-				// Hide navigation bar for immersive playback
-				window.decorView.systemUiVisibility =
-					(View.SYSTEM_UI_FLAG_FULLSCREEN
-					or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-					or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY)
-
-				// Display video across available screen area
-				fullscreenContainer.addView(
-					view,
-					FrameLayout.LayoutParams(
-						ViewGroup.LayoutParams.MATCH_PARENT,
-						ViewGroup.LayoutParams.MATCH_PARENT
-					)
-				)
-
-				fullscreenContainer.visibility = View.VISIBLE
-			}
+            override fun onShowCustomView(view: View, callback: CustomViewCallback) {
+                if (customView != null) {
+                    callback.onCustomViewHidden()
+                    return
+                }
+                customView = view
+                customViewCallback = callback
+                fullscreenContainer.addView(
+                    view,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+                fullscreenContainer.visibility = View.VISIBLE
+            }
 
             override fun onHideCustomView() {
-
-				customView?.let {
-					fullscreenContainer.removeView(it)
-				}
-
-				fullscreenContainer.visibility = View.GONE
-
-				// Restore previous window configuration
-				if (!wasFullscreenBeforeVideo) {
-					window.clearFlags(
-						WindowManager.LayoutParams.FLAG_FULLSCREEN
-					)
-				}
-
-				window.decorView.systemUiVisibility =
-					previousSystemUiVisibility
-
-				customViewCallback?.onCustomViewHidden()
-
-				customView = null
-				customViewCallback = null
-			}
+                customView?.let { fullscreenContainer.removeView(it) }
+                fullscreenContainer.visibility = View.GONE
+                customViewCallback?.onCustomViewHidden()
+                customView = null
+                customViewCallback = null
+            }
         }
     }
 
