@@ -6,16 +6,11 @@
 
     <application
         android:allowBackup="false"
-        android:appCategory="video"
+        android:appCategory="game"
         android:icon="@drawable/ic_launcher"
         android:label="Car Video"
         android:theme="@style/Theme.AppCompat.DayNight.NoActionBar"
         android:usesCleartextTraffic="false">
-
-        <!-- Verify this entry against Google's "Parked apps" doc for your AA version -->
-        <meta-data
-            android:name="android.software.car.display_compatibility"
-            android:value="true" />
 
         <activity
             android:name=".PlayerActivity"
