@@ -25,6 +25,7 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.TextView
+import android.webkit.CookieManager
 import android.widget.Toast
 import android.content.Intent
 import android.speech.RecognitionListener
@@ -57,7 +58,7 @@ class PlayerActivity : AppCompatActivity() {
     private var resumeUrl: String? = null
     private val lockSpeedMs = 22.22f            // ~7 km/h: lock above this (m/s)
     private val unlockSpeedMs = 19.44f          // ~3.6 km/h: unlock below this (m/s)
-	
+
     private val locationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) { applyLock("Waiting for GPS fix..."); startLocation() }
@@ -288,6 +289,11 @@ class PlayerActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupWebView() {
         WebView.setWebContentsDebuggingEnabled(true)
+        // Netflix needs cookies (login + DRM licence requests) incl. third-party ones
+        CookieManager.getInstance().apply {
+            setAcceptCookie(true)
+            setAcceptThirdPartyCookies(webView, true)
+        }
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -307,6 +313,18 @@ class PlayerActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView, url: String?) {
                 view.evaluateJavascript(cleanupJs, null)
+                if (url?.contains("netflix.com") == true) {
+                    view.evaluateJavascript(
+                        "(document.body && document.body.innerText.indexOf('M7702') >= 0)"
+                    ) { found ->
+                        if (found == "true") Toast.makeText(
+                            this@PlayerActivity,
+                            "Netflix blocked playback (DRM). Check Widevine level in the corner, " +
+                                "update Android System WebView, then reload.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
             }
 
             override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
