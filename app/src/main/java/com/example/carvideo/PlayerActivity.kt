@@ -25,6 +25,12 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.TextView
+import android.widget.Toast
+import android.content.Intent
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import java.net.URLEncoder
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -38,6 +44,8 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var handle: View
     private lateinit var fullscreenContainer: FrameLayout
     private lateinit var lockView: TextView
+    private lateinit var micButton: Button
+    private var recognizer: SpeechRecognizer? = null
     private lateinit var locationManager: LocationManager
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -49,7 +57,7 @@ class PlayerActivity : AppCompatActivity() {
     private var resumeUrl: String? = null
     private val lockSpeedMs = 22.22f            // ~7 km/h: lock above this (m/s)
     private val unlockSpeedMs = 19.44f          // ~3.6 km/h: unlock below this (m/s)
-
+	
     private val locationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) { applyLock("Waiting for GPS fix..."); startLocation() }
@@ -113,6 +121,7 @@ class PlayerActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.drmInfo).text = widevineInfo()
         setupWebView()
         setupLockOverlay()
+        setupMic()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() = goBack()
@@ -159,6 +168,8 @@ class PlayerActivity : AppCompatActivity() {
         moving = true
         lockView.text = message
         lockView.visibility = View.VISIBLE
+        micButton.visibility = View.GONE
+        recognizer?.cancel()
         if (customView != null) webView.webChromeClient?.onHideCustomView()
         webView.url?.takeIf { it != "about:blank" }?.let { resumeUrl = it }
         webView.evaluateJavascript("document.querySelectorAll('video,audio').forEach(m=>m.pause());", null)
@@ -168,7 +179,94 @@ class PlayerActivity : AppCompatActivity() {
     private fun releaseLock() {
         moving = false
         lockView.visibility = View.GONE
+        micButton.visibility = View.VISIBLE
         webView.loadUrl(resumeUrl ?: "https://www.netflix.com/")
+    }
+
+    // ---------- Voice commands (parked only) ----------
+    private val micPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) startListening()
+            else Toast.makeText(this, "Microphone permission needed", Toast.LENGTH_LONG).show()
+        }
+
+    private fun setupMic() {
+        micButton = Button(this).apply {
+            text = "\uD83C\uDFA4 Voice"
+            textSize = 20f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#E50914"))
+            setPadding(48, 24, 48, 24)
+            elevation = 50f                 // below the lock overlay (100f)
+            visibility = View.GONE          // shown only once parked
+            setOnClickListener { if (!moving) startListening() }
+        }
+        addContentView(
+            micButton,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.END
+            ).apply { setMargins(0, 0, 48, 48) }
+        )
+    }
+
+    private fun startListening() {
+        if (moving) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            micPermission.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            Toast.makeText(this, "Speech recognition not available on this phone", Toast.LENGTH_LONG).show()
+            return
+        }
+        recognizer?.destroy()
+        recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+            setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) { micButton.text = "Listening..." }
+                override fun onResults(results: Bundle?) {
+                    micButton.text = "\uD83C\uDFA4 Voice"
+                    val said = results
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()?.lowercase()
+                    if (said != null) handleCommand(said)
+                }
+                override fun onError(error: Int) {
+                    micButton.text = "\uD83C\uDFA4 Voice"
+                    Toast.makeText(this@PlayerActivity, "Didn't catch that, try again", Toast.LENGTH_SHORT).show()
+                }
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {}
+                override fun onPartialResults(partialResults: Bundle?) {}
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+        }
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+        }
+        recognizer?.startListening(intent)
+    }
+
+    private fun handleCommand(said: String) {
+        if (moving) return                  // same speed lock applies to voice
+        Toast.makeText(this, "Heard: $said", Toast.LENGTH_SHORT).show()
+        when {
+            said.startsWith("search ") || said.startsWith("play ") -> {
+                val q = said.substringAfter(" ").trim()
+                webView.loadUrl("https://www.youtube.com/results?search_query=" + URLEncoder.encode(q, "UTF-8"))
+            }
+            "netflix" in said -> webView.loadUrl("https://www.netflix.com/")
+            "youtube" in said -> webView.loadUrl("https://www.youtube.com/")
+            "back" in said -> goBack()
+            "reload" in said || "refresh" in said -> webView.reload()
+            "full" in said -> sendFullscreenHotkey()
+            else -> Toast.makeText(this, "Try: YouTube, Netflix, search ..., back, fullscreen", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun setBarVisible(visible: Boolean) {
@@ -233,6 +331,7 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 customView = view
                 customViewCallback = callback
+                micButton.visibility = View.GONE
                 topBar.visibility = View.GONE
                 handle.visibility = View.GONE
                 fullscreenContainer.addView(
@@ -252,6 +351,7 @@ class PlayerActivity : AppCompatActivity() {
                 customView = null
                 customViewCallback = null
                 handle.visibility = View.VISIBLE
+                if (!moving) micButton.visibility = View.VISIBLE
             }
         }
     }
@@ -299,6 +399,7 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         ui.removeCallbacksAndMessages(null)
+        recognizer?.destroy()
         locationManager.removeUpdates(locListener)
         topBar.removeCallbacks(hideBar)
         (webView.parent as? ViewGroup)?.removeView(webView)
