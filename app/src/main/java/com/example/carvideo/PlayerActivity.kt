@@ -54,7 +54,12 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var micButton: Button
     private var recognizer: SpeechRecognizer? = null
     private lateinit var overrideButton: Button
-    private lateinit var statusView: TextView
+    private lateinit var edgeHandle: Button
+    private lateinit var navButton: Button
+    private lateinit var logButton: Button
+    private var panelOpen = false
+    private val panelHide = Runnable { panelOpen = false; refreshPanel() }
+    private val logLines = ArrayDeque<String>()   // shown only in the Logs menu, never on screen
     private lateinit var mapsButton: Button
     private var videoUrl: String? = null           // page to return to when leaving Maps
     private var clearHistoryPending = false
@@ -81,8 +86,8 @@ class PlayerActivity : AppCompatActivity() {
     private var moving = true                 // fail safe: locked until we know the car is parked
     private var lastFixMs = 0L
     private var resumeUrl: String? = null
-    private val lockSpeedMs = 2.0f            // ~7 km/h: lock above this (m/s)
-    private val unlockSpeedMs = 1.0f          // ~3.6 km/h: unlock below this (m/s)
+    private val lockSpeedMs = 22.22f            // ~7 km/h: lock above this (m/s)
+    private val unlockSpeedMs = 19.44f          // ~3.6 km/h: unlock below this (m/s)
 
     private val locationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -193,22 +198,6 @@ class PlayerActivity : AppCompatActivity() {
             ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
 
-        statusView = TextView(this).apply {
-            textSize = 12f
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#99000000"))
-            setPadding(16, 8, 16, 8)
-            elevation = 40f
-        }
-        addContentView(
-            statusView,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.START
-            )
-        )
-
         mapsButton = Button(this).apply {
             text = "\uD83D\uDDFA Maps"
             textSize = 18f
@@ -216,6 +205,7 @@ class PlayerActivity : AppCompatActivity() {
             setBackgroundColor(Color.parseColor("#1A73E8"))
             setPadding(40, 20, 40, 20)
             elevation = 150f                 // above the lock overlay, so Maps stays reachable while moving
+            visibility = View.GONE           // appears only when the side panel is open
             setOnClickListener { if (onMapsPage(webView.url)) leaveMaps() else openMaps() }
         }
         addContentView(
@@ -225,6 +215,63 @@ class PlayerActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.END
             ).apply { setMargins(0, 0, 48, 220) }
+        )
+
+        logButton = Button(this).apply {
+            text = "Logs"
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#55555F"))
+            setPadding(40, 16, 40, 16)
+            elevation = 150f
+            visibility = View.GONE
+            setOnClickListener { showLogs() }
+        }
+        addContentView(
+            logButton,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.END
+            ).apply { setMargins(0, 0, 48, 352) }
+        )
+
+        navButton = Button(this).apply {
+            text = "\u25B6 Navigate"
+            textSize = 18f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#0F9D58"))
+            setPadding(40, 20, 40, 20)
+            elevation = 150f
+            visibility = View.GONE              // only when a Maps route is on screen
+            setOnClickListener { startNavigation() }
+        }
+        addContentView(
+            navButton,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.END
+            ).apply { setMargins(0, 0, 48, 504) }
+        )
+
+        edgeHandle = Button(this).apply {
+            text = "\u25C2"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#99000000"))
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(12, 48, 12, 48)
+            elevation = 150f
+            setOnClickListener { togglePanel() }
+        }
+        addContentView(
+            edgeHandle,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.END or Gravity.CENTER_VERTICAL
+            )
         )
 
         overrideButton = Button(this).apply {
@@ -283,7 +330,7 @@ class PlayerActivity : AppCompatActivity() {
         if (noGpsLock) ui.postDelayed(showOverride, 5_000)    // offered after 5s with no GPS
         lockView.text = message
         lockView.visibility = if (onMapsPage(webView.url)) View.GONE else View.VISIBLE
-        micButton.visibility = View.GONE
+        refreshPanel()
         recognizer?.cancel()
         if (customView != null) webView.webChromeClient?.onHideCustomView()
         webView.url?.takeIf { it != "about:blank" }?.let { resumeUrl = it }
@@ -295,7 +342,7 @@ class PlayerActivity : AppCompatActivity() {
     private fun releaseLock() {
         moving = false
         lockView.visibility = View.GONE
-        micButton.visibility = View.VISIBLE
+        refreshPanel()
         ui.removeCallbacks(showOverride)
         overrideButton.visibility = View.GONE
         setStatus("Unlocked, page: ${webView.url ?: "none yet, loading..."}")
@@ -401,6 +448,7 @@ class PlayerActivity : AppCompatActivity() {
 
     /** While moving: show the red screen on every page except Maps. */
     private fun updateLockVisibility(url: String?) {
+        refreshPanel()
         if (!moving || !::lockView.isInitialized) return
         val maps = onMapsPage(url)
         lockView.visibility = if (maps) View.GONE else View.VISIBLE
@@ -425,11 +473,64 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun setStatus(text: String) {
-        if (::statusView.isInitialized) {
-            val size = "${window.decorView.width}x${window.decorView.height}px"
-            statusView.text = (if (moving) "LOCKED | " else "OK | ") + size + " | " + text
+    // ---------- Side panel (slides in from the right edge, hides itself) ----------
+    private fun refreshPanel() {
+        if (!::micButton.isInitialized || !::mapsButton.isInitialized || !::edgeHandle.isInitialized ||
+            !::navButton.isInitialized || !::logButton.isInitialized) return
+        val full = customView != null                       // hide everything in fullscreen video
+        val u = webView.url
+        val dir = u != null && onMapsPage(u) && u.contains("/maps/dir/")
+        val show = panelOpen && !full
+        edgeHandle.visibility = if (full) View.GONE else View.VISIBLE
+        edgeHandle.text = if (panelOpen) "\u25B8" else "\u25C2"
+        mapsButton.visibility = if (show) View.VISIBLE else View.GONE
+        logButton.visibility = if (show) View.VISIBLE else View.GONE
+        navButton.visibility = if (show && dir) View.VISIBLE else View.GONE
+        micButton.visibility = if (show && !moving) View.VISIBLE else View.GONE
+    }
+
+    private fun togglePanel() {
+        panelOpen = !panelOpen
+        ui.removeCallbacks(panelHide)
+        if (panelOpen) ui.postDelayed(panelHide, 5000)      // auto-hide after 5 seconds
+        refreshPanel()
+    }
+
+    /** Hands the route to the real Google Maps app, which has the Start / turn-by-turn navigation. */
+    private fun startNavigation() {
+        val segs = Uri.parse(webView.url ?: return).pathSegments
+        val i = segs.indexOf("dir")
+        val stops = if (i >= 0) segs.drop(i + 1)
+            .filter { it.isNotBlank() && !it.startsWith("@") && !it.startsWith("data=") } else emptyList()
+        val dest = stops.lastOrNull()?.replace('+', ' ')
+        if (dest == null) {
+            Toast.makeText(this, "Pick a destination first", Toast.LENGTH_SHORT).show()
+            return
         }
+        try {
+            startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=" + Uri.encode(dest)))
+                    .setPackage("com.google.android.apps.maps")
+            )
+        } catch (e: Exception) {
+            Toast.makeText(this, "Couldn't open the Google Maps app", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun showLogs() {
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("Logs")
+            .setMessage(if (logLines.isEmpty()) "No logs yet" else logLines.joinToString("\n"))
+            .setPositiveButton("Close", null)
+            .show()
+    }
+
+    private fun setStatus(text: String) {
+        if (text.startsWith("Loading")) return               // skip noisy progress lines
+        val t = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+        val size = "${window.decorView.width}x${window.decorView.height}px"
+        logLines.addLast("$t ${if (moving) "LOCKED" else "OK"} $size $text")
+        while (logLines.size > 80) logLines.removeFirst()
     }
 
     private fun setBarVisible(visible: Boolean) {
@@ -539,7 +640,7 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 customView = view
                 customViewCallback = callback
-                micButton.visibility = View.GONE
+                refreshPanel()
                 topBar.visibility = View.GONE
                 handle.visibility = View.GONE
                 fullscreenContainer.addView(
@@ -559,7 +660,7 @@ class PlayerActivity : AppCompatActivity() {
                 customView = null
                 customViewCallback = null
                 handle.visibility = View.VISIBLE
-                if (!moving) micButton.visibility = View.VISIBLE
+                refreshPanel()
             }
         }
     }
