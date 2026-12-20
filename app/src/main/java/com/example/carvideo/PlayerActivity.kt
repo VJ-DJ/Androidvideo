@@ -232,7 +232,7 @@ class PlayerActivity : AppCompatActivity() {
         noGpsLock = message.startsWith("Waiting for GPS") || message.startsWith("GPS signal lost")
         ui.removeCallbacks(showOverride)
         overrideButton.visibility = View.GONE
-        if (noGpsLock) ui.postDelayed(showOverride, 15_000)   // offered only after 15s with no GPS
+        if (noGpsLock) ui.postDelayed(showOverride, 5_000)    // offered after 5s with no GPS
         lockView.text = message
         lockView.visibility = View.VISIBLE
         micButton.visibility = View.GONE
