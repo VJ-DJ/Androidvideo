@@ -25,6 +25,8 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.TextView
+import android.webkit.GeolocationPermissions
+import android.net.Uri
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import android.webkit.WebResourceError
@@ -53,6 +55,9 @@ class PlayerActivity : AppCompatActivity() {
     private var recognizer: SpeechRecognizer? = null
     private lateinit var overrideButton: Button
     private lateinit var statusView: TextView
+    private lateinit var mapsButton: Button
+    private var videoUrl: String? = null           // page to return to when leaving Maps
+    private var clearHistoryPending = false
     private var crashRecovered = false
 
     // Safe-area margins in dp. If the head unit clips the app window (right side cut off),
@@ -65,7 +70,7 @@ class PlayerActivity : AppCompatActivity() {
     private var manualParked = false          // user confirmed "parked" while there is no GPS data
     private var noGpsLock = false             // current lock is only because GPS data is missing
     private val showOverride = Runnable {
-        if (moving && noGpsLock) overrideButton.visibility = View.VISIBLE
+        if (moving && noGpsLock && !onMapsPage(webView.url)) overrideButton.visibility = View.VISIBLE
     }
     private lateinit var locationManager: LocationManager
     private var customView: View? = null
@@ -76,8 +81,8 @@ class PlayerActivity : AppCompatActivity() {
     private var moving = true                 // fail safe: locked until we know the car is parked
     private var lastFixMs = 0L
     private var resumeUrl: String? = null
-    private val lockSpeedMs = 22.22f            // ~7 km/h: lock above this (m/s)
-    private val unlockSpeedMs = 19.44f          // ~3.6 km/h: unlock below this (m/s)
+    private val lockSpeedMs = 2.0f            // ~7 km/h: lock above this (m/s)
+    private val unlockSpeedMs = 1.0f          // ~3.6 km/h: unlock below this (m/s)
 
     private val locationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -147,10 +152,10 @@ class PlayerActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnBack).setOnClickListener { goBack(); setBarVisible(false) }
         findViewById<Button>(R.id.btnReload).setOnClickListener { webView.reload(); setBarVisible(false) }
         findViewById<Button>(R.id.btnNetflix).setOnClickListener {
-            webView.loadUrl("https://www.netflix.com/"); setBarVisible(false)
+            if (!moving) webView.loadUrl("https://www.netflix.com/"); setBarVisible(false)
         }
         findViewById<Button>(R.id.btnYoutube).setOnClickListener {
-            webView.loadUrl("https://www.youtube.com/"); setBarVisible(false)
+            if (!moving) webView.loadUrl("https://www.youtube.com/"); setBarVisible(false)
         }
         findViewById<Button>(R.id.btnFull).setOnClickListener {
             setBarVisible(false)
@@ -202,6 +207,24 @@ class PlayerActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.START
             )
+        )
+
+        mapsButton = Button(this).apply {
+            text = "\uD83D\uDDFA Maps"
+            textSize = 18f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#1A73E8"))
+            setPadding(40, 20, 40, 20)
+            elevation = 150f                 // above the lock overlay, so Maps stays reachable while moving
+            setOnClickListener { if (onMapsPage(webView.url)) leaveMaps() else openMaps() }
+        }
+        addContentView(
+            mapsButton,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.END
+            ).apply { setMargins(0, 0, 48, 220) }
         )
 
         overrideButton = Button(this).apply {
@@ -259,7 +282,7 @@ class PlayerActivity : AppCompatActivity() {
         overrideButton.visibility = View.GONE
         if (noGpsLock) ui.postDelayed(showOverride, 5_000)    // offered after 5s with no GPS
         lockView.text = message
-        lockView.visibility = View.VISIBLE
+        lockView.visibility = if (onMapsPage(webView.url)) View.GONE else View.VISIBLE
         micButton.visibility = View.GONE
         recognizer?.cancel()
         if (customView != null) webView.webChromeClient?.onHideCustomView()
@@ -366,6 +389,42 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
+    // ---------- Google Maps mode (allowed while moving; video is not) ----------
+    private fun isMapsUrl(u: Uri): Boolean {
+        val h = u.host ?: return false
+        val p = u.path ?: ""
+        return h == "maps.google.com" || h == "maps.app.goo.gl" || h == "consent.google.com" ||
+            (h.contains("google.") && p.startsWith("/maps"))
+    }
+
+    private fun onMapsPage(url: String?): Boolean = url != null && isMapsUrl(Uri.parse(url))
+
+    /** While moving: show the red screen on every page except Maps. */
+    private fun updateLockVisibility(url: String?) {
+        if (!moving || !::lockView.isInitialized) return
+        val maps = onMapsPage(url)
+        lockView.visibility = if (maps) View.GONE else View.VISIBLE
+        if (!maps) webView.evaluateJavascript("document.querySelectorAll('video,audio').forEach(m=>m.pause());", null)
+    }
+
+    private fun openMaps() {
+        videoUrl = webView.url?.takeIf { it != "about:blank" && !onMapsPage(it) } ?: videoUrl
+        webView.evaluateJavascript("document.querySelectorAll('video,audio').forEach(m=>m.pause());", null)
+        clearHistoryPending = true
+        webView.loadUrl("https://www.google.com/maps")
+    }
+
+    private fun leaveMaps() {
+        clearHistoryPending = false
+        if (moving) {
+            // Never start a video page while moving: park on a blank page, restore it when parked
+            resumeUrl = videoUrl ?: resumeUrl
+            webView.loadUrl("about:blank")
+        } else {
+            webView.loadUrl(videoUrl ?: "https://www.youtube.com/")
+        }
+    }
+
     private fun setStatus(text: String) {
         if (::statusView.isInitialized) {
             val size = "${window.decorView.width}x${window.decorView.height}px"
@@ -395,6 +454,7 @@ class PlayerActivity : AppCompatActivity() {
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
+            setGeolocationEnabled(true)
             mediaPlaybackRequiresUserGesture = false
             useWideViewPort = true
             loadWithOverviewMode = true
@@ -406,8 +466,14 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         webView.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                request.url.scheme !in listOf("http", "https")
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                if (request.url.scheme !in listOf("http", "https")) return true
+                if (moving && !isMapsUrl(request.url)) {   // while moving, only Maps pages may load
+                    Toast.makeText(this@PlayerActivity, "Only Maps is available while moving", Toast.LENGTH_SHORT).show()
+                    return true
+                }
+                return false
+            }
 
             override fun onReceivedError(
                 view: WebView, request: WebResourceRequest, error: WebResourceError
@@ -429,15 +495,30 @@ class PlayerActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView, url: String?) {
                 setStatus("Loaded: ${url ?: ""}")
+                if (clearHistoryPending && onMapsPage(url)) {
+                    view.clearHistory()          // Back can't return to a video page while moving
+                    clearHistoryPending = false
+                }
+                if (::mapsButton.isInitialized)
+                    mapsButton.text = if (onMapsPage(url)) "\u2715 Exit Maps" else "\uD83D\uDDFA Maps"
+                updateLockVisibility(url)
                 view.evaluateJavascript(cleanupJs, null)
             }
 
             override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
                 view.evaluateJavascript(cleanupJs, null) // YouTube navigates without full page loads
+                updateLockVisibility(url)
             }
         }
 
         webView.webChromeClient = object : WebChromeClient() {
+            // Let Google Maps read the phone's location (only Google origins)
+            override fun onGeolocationPermissionsShowPrompt(
+                origin: String, callback: GeolocationPermissions.Callback
+            ) {
+                callback.invoke(origin, origin.contains("google."), false)
+            }
+
             override fun onProgressChanged(view: WebView, newProgress: Int) {
                 if (newProgress < 100) setStatus("Loading $newProgress%: ${view.url ?: ""}")
             }
@@ -487,6 +568,7 @@ class PlayerActivity : AppCompatActivity() {
         when {
             customView != null -> webView.webChromeClient?.onHideCustomView()
             webView.canGoBack() -> webView.goBack()
+            onMapsPage(webView.url) -> leaveMaps()
             else -> finish()
         }
     }
