@@ -25,6 +25,8 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.TextView
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import android.webkit.WebResourceError
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.CookieManager
@@ -52,6 +54,14 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var overrideButton: Button
     private lateinit var statusView: TextView
     private var crashRecovered = false
+
+    // Safe-area margins in dp. If the head unit clips the app window (right side cut off),
+    // raise safeRightDp (and the others if needed). Everything, including the mic button,
+    // the status line and the lock screen, moves inside these margins.
+    private val safeLeftDp = 0
+    private val safeTopDp = 0
+    private val safeRightDp = 0
+    private val safeBottomDp = 0
     private var manualParked = false          // user confirmed "parked" while there is no GPS data
     private var noGpsLock = false             // current lock is only because GPS data is missing
     private val showOverride = Runnable {
@@ -112,6 +122,21 @@ class PlayerActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_player)
         locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+
+        // Keep the page and every overlay inside the visible area of the head unit
+        val d = resources.displayMetrics.density
+        ViewCompat.setOnApplyWindowInsetsListener(findViewById<ViewGroup>(android.R.id.content)) { v, insets ->
+            val b = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            v.setPadding(
+                b.left + (safeLeftDp * d).toInt(),
+                b.top + (safeTopDp * d).toInt(),
+                b.right + (safeRightDp * d).toInt(),
+                b.bottom + (safeBottomDp * d).toInt()
+            )
+            insets
+        }
 
         webView = findViewById(R.id.webView)
         topBar = findViewById(R.id.topBar)
@@ -342,7 +367,10 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun setStatus(text: String) {
-        if (::statusView.isInitialized) statusView.text = (if (moving) "LOCKED | " else "OK | ") + text
+        if (::statusView.isInitialized) {
+            val size = "${window.decorView.width}x${window.decorView.height}px"
+            statusView.text = (if (moving) "LOCKED | " else "OK | ") + size + " | " + text
+        }
     }
 
     private fun setBarVisible(visible: Boolean) {
