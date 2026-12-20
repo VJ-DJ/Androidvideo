@@ -66,6 +66,8 @@ class PlayerActivity : AppCompatActivity() {
         }
 
     private val locListener = LocationListener { loc ->
+        // Network/passive fixes often have no speed: don't trust them to unlock
+        if (!loc.hasSpeed() && loc.provider != LocationManager.GPS_PROVIDER) return@LocationListener
         lastFixMs = System.currentTimeMillis()
         val speed = if (loc.hasSpeed()) loc.speed else 0f
         if (!moving && speed > lockSpeedMs) applyLock("Vehicle is moving\nVideo is locked until you park.")
@@ -75,7 +77,7 @@ class PlayerActivity : AppCompatActivity() {
     // If GPS goes silent, stay safe and lock
     private val watchdog = object : Runnable {
         override fun run() {
-            if (!moving && System.currentTimeMillis() - lastFixMs > 10_000)
+            if (!moving && System.currentTimeMillis() - lastFixMs > 30_000)
                 applyLock("GPS signal lost\nVideo is locked.")
             ui.postDelayed(this, 3000)
         }
@@ -129,7 +131,7 @@ class PlayerActivity : AppCompatActivity() {
         })
 
         // Nothing loads until the car is confirmed parked
-        resumeUrl = savedInstanceState?.getString("url") ?: "https://www.netflix.com/"
+        resumeUrl = savedInstanceState?.getString("url") ?: "https://www.youtube.com/"
         applyLock("Waiting for GPS fix...")
         startLocation()
     }
@@ -160,6 +162,17 @@ class PlayerActivity : AppCompatActivity() {
             locationPermission.launch(Manifest.permission.ACCESS_FINE_LOCATION)
             return
         }
+        // Fast start 1: reuse a fresh fix (e.g. from Google Maps) if it shows we are parked
+        val recent = listOf(LocationManager.GPS_PROVIDER, LocationManager.PASSIVE_PROVIDER)
+            .mapNotNull { runCatching { locationManager.getLastKnownLocation(it) }.getOrNull() }
+            .filter { it.hasSpeed() && System.currentTimeMillis() - it.time < 30_000 }
+            .maxByOrNull { it.time }
+        if (recent != null) locListener.onLocationChanged(recent)
+
+        // Fast start 2: also listen passively, so fixes requested by Maps reach us instantly
+        runCatching {
+            locationManager.requestLocationUpdates(LocationManager.PASSIVE_PROVIDER, 1000L, 0f, locListener)
+        }
         locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, locListener)
         ui.removeCallbacks(watchdog)
         ui.postDelayed(watchdog, 3000)
@@ -174,14 +187,16 @@ class PlayerActivity : AppCompatActivity() {
         if (customView != null) webView.webChromeClient?.onHideCustomView()
         webView.url?.takeIf { it != "about:blank" }?.let { resumeUrl = it }
         webView.evaluateJavascript("document.querySelectorAll('video,audio').forEach(m=>m.pause());", null)
-        webView.loadUrl("about:blank")
+        // No page reload here: the opaque red overlay covers the page and blocks touches,
+        // and media is already paused. Reloading on every lock/unlock caused the white screen.
     }
 
     private fun releaseLock() {
         moving = false
         lockView.visibility = View.GONE
         micButton.visibility = View.VISIBLE
-        webView.loadUrl(resumeUrl ?: "https://www.netflix.com/")
+        val cur = webView.url
+        if (cur == null || cur == "about:blank") webView.loadUrl(resumeUrl ?: "https://www.youtube.com/")
     }
 
     // ---------- Voice commands (parked only) ----------
@@ -313,7 +328,7 @@ class PlayerActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView, url: String?) {
                 view.evaluateJavascript(cleanupJs, null)
-                if (url?.contains("netflix.com") == true) {
+                if (url?.contains("netflix.com/watch") == true) {
                     view.evaluateJavascript(
                         "(document.body && document.body.innerText.indexOf('M7702') >= 0)"
                     ) { found ->
