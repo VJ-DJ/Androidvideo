@@ -31,4 +31,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: VJDJ-CarVideo-apk
-          path: app/build/outputs/apk/debug/vjdj-carvideo.apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
