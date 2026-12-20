@@ -25,6 +25,8 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.TextView
+import android.webkit.WebResourceError
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.CookieManager
 import android.widget.Toast
 import android.content.Intent
@@ -47,6 +49,14 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var lockView: TextView
     private lateinit var micButton: Button
     private var recognizer: SpeechRecognizer? = null
+    private lateinit var overrideButton: Button
+    private lateinit var statusView: TextView
+    private var crashRecovered = false
+    private var manualParked = false          // user confirmed "parked" while there is no GPS data
+    private var noGpsLock = false             // current lock is only because GPS data is missing
+    private val showOverride = Runnable {
+        if (moving && noGpsLock) overrideButton.visibility = View.VISIBLE
+    }
     private lateinit var locationManager: LocationManager
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -69,6 +79,7 @@ class PlayerActivity : AppCompatActivity() {
         // Network/passive fixes often have no speed: don't trust them to unlock
         if (!loc.hasSpeed() && loc.provider != LocationManager.GPS_PROVIDER) return@LocationListener
         lastFixMs = System.currentTimeMillis()
+        manualParked = false
         val speed = if (loc.hasSpeed()) loc.speed else 0f
         if (!moving && speed > lockSpeedMs) applyLock("Vehicle is moving\nVideo is locked until you park.")
         else if (moving && speed < unlockSpeedMs) releaseLock()
@@ -77,7 +88,7 @@ class PlayerActivity : AppCompatActivity() {
     // If GPS goes silent, stay safe and lock
     private val watchdog = object : Runnable {
         override fun run() {
-            if (!moving && System.currentTimeMillis() - lastFixMs > 30_000)
+            if (!moving && !manualParked && System.currentTimeMillis() - lastFixMs > 30_000)
                 applyLock("GPS signal lost\nVideo is locked.")
             ui.postDelayed(this, 3000)
         }
@@ -151,6 +162,44 @@ class PlayerActivity : AppCompatActivity() {
             lockView,
             ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
+
+        statusView = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#99000000"))
+            setPadding(16, 8, 16, 8)
+            elevation = 40f
+        }
+        addContentView(
+            statusView,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.START
+            )
+        )
+
+        overrideButton = Button(this).apply {
+            text = "I'm parked - continue"
+            textSize = 22f
+            setTextColor(Color.parseColor("#B00020"))
+            setBackgroundColor(Color.WHITE)
+            setPadding(64, 32, 64, 32)
+            elevation = 150f                // above the lock overlay (100f)
+            visibility = View.GONE
+            setOnClickListener {
+                manualParked = true         // valid only until the next real GPS fix
+                releaseLock()
+            }
+        }
+        addContentView(
+            overrideButton,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply { setMargins(0, 0, 0, 96) }
+        )
     }
 
     @SuppressLint("MissingPermission")
@@ -180,6 +229,10 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun applyLock(message: String) {
         moving = true
+        noGpsLock = message.startsWith("Waiting for GPS") || message.startsWith("GPS signal lost")
+        ui.removeCallbacks(showOverride)
+        overrideButton.visibility = View.GONE
+        if (noGpsLock) ui.postDelayed(showOverride, 15_000)   // offered only after 15s with no GPS
         lockView.text = message
         lockView.visibility = View.VISIBLE
         micButton.visibility = View.GONE
@@ -195,6 +248,9 @@ class PlayerActivity : AppCompatActivity() {
         moving = false
         lockView.visibility = View.GONE
         micButton.visibility = View.VISIBLE
+        ui.removeCallbacks(showOverride)
+        overrideButton.visibility = View.GONE
+        setStatus("Unlocked, page: ${webView.url ?: "none yet, loading..."}")
         val cur = webView.url
         if (cur == null || cur == "about:blank") webView.loadUrl(resumeUrl ?: "https://www.youtube.com/")
     }
@@ -285,6 +341,10 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
+    private fun setStatus(text: String) {
+        if (::statusView.isInitialized) statusView.text = (if (moving) "LOCKED | " else "OK | ") + text
+    }
+
     private fun setBarVisible(visible: Boolean) {
         topBar.removeCallbacks(hideBar)
         topBar.visibility = if (visible) View.VISIBLE else View.GONE
@@ -304,11 +364,6 @@ class PlayerActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupWebView() {
         WebView.setWebContentsDebuggingEnabled(true)
-        // Netflix needs cookies (login + DRM licence requests) incl. third-party ones
-        CookieManager.getInstance().apply {
-            setAcceptCookie(true)
-            setAcceptThirdPartyCookies(webView, true)
-        }
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -326,20 +381,27 @@ class PlayerActivity : AppCompatActivity() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
                 request.url.scheme !in listOf("http", "https")
 
-            override fun onPageFinished(view: WebView, url: String?) {
-                view.evaluateJavascript(cleanupJs, null)
-                if (url?.contains("netflix.com/watch") == true) {
-                    view.evaluateJavascript(
-                        "(document.body && document.body.innerText.indexOf('M7702') >= 0)"
-                    ) { found ->
-                        if (found == "true") Toast.makeText(
-                            this@PlayerActivity,
-                            "Netflix blocked playback (DRM). Check Widevine level in the corner, " +
-                                "update Android System WebView, then reload.",
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
+            override fun onReceivedError(
+                view: WebView, request: WebResourceRequest, error: WebResourceError
+            ) {
+                if (request.isForMainFrame)
+                    setStatus("Load error: ${error.description} (${request.url.host})")
+            }
+
+            // A crashed WebView renderer leaves a blank white page; recover once instead of staying blank
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                setStatus("Page process crashed (crashed=${detail.didCrash()})")
+                if (!crashRecovered) {
+                    crashRecovered = true
+                    Toast.makeText(this@PlayerActivity, "Page crashed, restarting...", Toast.LENGTH_LONG).show()
+                    ui.post { recreate() }
                 }
+                return true
+            }
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                setStatus("Loaded: ${url ?: ""}")
+                view.evaluateJavascript(cleanupJs, null)
             }
 
             override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
@@ -348,6 +410,10 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         webView.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView, newProgress: Int) {
+                if (newProgress < 100) setStatus("Loading $newProgress%: ${view.url ?: ""}")
+            }
+
             override fun onPermissionRequest(request: PermissionRequest) {
                 runOnUiThread {
                     val allowed = request.resources.filter {
