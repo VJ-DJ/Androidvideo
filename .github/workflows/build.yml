@@ -2,7 +2,7 @@ name: Build APK
 
 on:
   push:
-    branches: [ maps ]
+    branches: [ maps-gps-fix ]
   workflow_dispatch:
 
 jobs:
