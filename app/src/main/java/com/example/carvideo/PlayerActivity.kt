@@ -362,6 +362,7 @@ class PlayerActivity : AppCompatActivity() {
             }
             "netflix" in said -> webView.loadUrl("https://www.netflix.com/")
             "youtube" in said -> webView.loadUrl("https://www.youtube.com/")
+            "prime" in said -> webView.loadUrl("https://www.primevideo.com/")
             "back" in said -> goBack()
             "reload" in said || "refresh" in said -> webView.reload()
             "full" in said -> sendFullscreenHotkey()
