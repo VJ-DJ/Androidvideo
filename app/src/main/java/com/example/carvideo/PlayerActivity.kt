@@ -2,22 +2,25 @@ package com.example.carvideo
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
-import android.location.LocationListener
-import android.location.LocationManager
 import android.media.MediaDrm
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -25,21 +28,14 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.TextView
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
-import android.webkit.WebResourceError
-import android.webkit.RenderProcessGoneDetail
-import android.webkit.CookieManager
 import android.widget.Toast
-import android.content.Intent
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
-import java.net.URLEncoder
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import java.net.URLEncoder
 import java.util.UUID
 
 class PlayerActivity : AppCompatActivity() {
@@ -48,61 +44,24 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var topBar: View
     private lateinit var handle: View
     private lateinit var fullscreenContainer: FrameLayout
-    private lateinit var lockView: TextView
     private lateinit var micButton: Button
     private var recognizer: SpeechRecognizer? = null
-    private lateinit var overrideButton: Button
     private lateinit var statusView: TextView
     private var crashRecovered = false
 
     // Safe-area margins in dp. If the head unit clips the app window (right side cut off),
-    // raise safeRightDp (and the others if needed). Everything, including the mic button,
-    // the status line and the lock screen, moves inside these margins.
+    // raise safeRightDp (and the others if needed). Everything, including the mic button
+    // and the status line, moves inside these margins.
     private val safeLeftDp = 0
     private val safeTopDp = 0
     private val safeRightDp = 0
     private val safeBottomDp = 0
-    private var manualParked = false          // user confirmed "parked" while there is no GPS data
-    private var noGpsLock = false             // current lock is only because GPS data is missing
-    private val showOverride = Runnable {
-        if (moving && noGpsLock) overrideButton.visibility = View.VISIBLE
-    }
-    private lateinit var locationManager: LocationManager
+
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
-    // ---- Speed lock state ----
     private val ui = Handler(Looper.getMainLooper())
-    private var moving = true                 // fail safe: locked until we know the car is parked
-    private var lastFixMs = 0L
     private var resumeUrl: String? = null
-    private val lockSpeedMs = 22.22f            // ~7 km/h: lock above this (m/s)
-    private val unlockSpeedMs = 19.44f          // ~3.6 km/h: unlock below this (m/s)
-
-    private val locationPermission =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (granted) { applyLock("Waiting for GPS fix..."); startLocation() }
-            else applyLock("Location permission needed\nAllow it so the app can tell you are parked.")
-        }
-
-    private val locListener = LocationListener { loc ->
-        // Network/passive fixes often have no speed: don't trust them to unlock
-        if (!loc.hasSpeed() && loc.provider != LocationManager.GPS_PROVIDER) return@LocationListener
-        lastFixMs = System.currentTimeMillis()
-        manualParked = false
-        val speed = if (loc.hasSpeed()) loc.speed else 0f
-        if (!moving && speed > lockSpeedMs) applyLock("Vehicle is moving\nVideo is locked until you park.")
-        else if (moving && speed < unlockSpeedMs) releaseLock()
-    }
-
-    // If GPS goes silent, stay safe and lock
-    private val watchdog = object : Runnable {
-        override fun run() {
-            if (!moving && !manualParked && System.currentTimeMillis() - lastFixMs > 30_000)
-                applyLock("GPS signal lost\nVideo is locked.")
-            ui.postDelayed(this, 3000)
-        }
-    }
 
     private val widevineUuid = UUID(-0x121074568629b532L, -0x5c37d8232ae2de13L)
     private val hideBar = Runnable { setBarVisible(false) }
@@ -121,7 +80,6 @@ class PlayerActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_player)
-        locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
 
         // Keep the page and every overlay inside the visible area of the head unit
         val d = resources.displayMetrics.density
@@ -152,7 +110,6 @@ class PlayerActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnYoutube).setOnClickListener {
             webView.loadUrl("https://www.youtube.com/"); setBarVisible(false)
         }
-
         findViewById<Button>(R.id.btnPrime).setOnClickListener {
             webView.loadUrl("https://www.primevideo.com/"); setBarVisible(false)
         }
@@ -161,36 +118,21 @@ class PlayerActivity : AppCompatActivity() {
             sendFullscreenHotkey()
         }
         findViewById<TextView>(R.id.drmInfo).text = widevineInfo()
+
+        setupStatusOverlay()
         setupWebView()
-        setupLockOverlay()
         setupMic()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() = goBack()
         })
 
-        // Nothing loads until the car is confirmed parked
-        resumeUrl = savedInstanceState?.getString("url") ?: "https://www.youtube.com/"
-        applyLock("Waiting for GPS fix...")
-        startLocation()
+        val startUrl = savedInstanceState?.getString("url") ?: "https://www.youtube.com/"
+        resumeUrl = startUrl
+        webView.loadUrl(startUrl)
     }
 
-    // ---------- Speed lock ----------
-    private fun setupLockOverlay() {
-        lockView = TextView(this).apply {
-            setBackgroundColor(Color.parseColor("#B00020"))
-            setTextColor(Color.WHITE)
-            textSize = 28f
-            gravity = Gravity.CENTER
-            setPadding(48, 48, 48, 48)
-            isClickable = true            // swallows every touch while locked
-            elevation = 100f
-        }
-        addContentView(
-            lockView,
-            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-        )
-
+    private fun setupStatusOverlay() {
         statusView = TextView(this).apply {
             textSize = 12f
             setTextColor(Color.WHITE)
@@ -206,84 +148,9 @@ class PlayerActivity : AppCompatActivity() {
                 Gravity.BOTTOM or Gravity.START
             )
         )
-
-        overrideButton = Button(this).apply {
-            text = "I'm parked - continue"
-            textSize = 22f
-            setTextColor(Color.parseColor("#B00020"))
-            setBackgroundColor(Color.WHITE)
-            setPadding(64, 32, 64, 32)
-            elevation = 150f                // above the lock overlay (100f)
-            visibility = View.GONE
-            setOnClickListener {
-                manualParked = true         // valid only until the next real GPS fix
-                releaseLock()
-            }
-        }
-        addContentView(
-            overrideButton,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            ).apply { setMargins(0, 0, 0, 96) }
-        )
     }
 
-    @SuppressLint("MissingPermission")
-    private fun startLocation() {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            applyLock("Location permission needed\nAllow it so the app can tell you are parked.")
-            locationPermission.launch(Manifest.permission.ACCESS_FINE_LOCATION)
-            return
-        }
-        // Fast start 1: reuse a fresh fix (e.g. from Google Maps) if it shows we are parked
-        val recent = listOf(LocationManager.GPS_PROVIDER, LocationManager.PASSIVE_PROVIDER)
-            .mapNotNull { runCatching { locationManager.getLastKnownLocation(it) }.getOrNull() }
-            .filter { it.hasSpeed() && System.currentTimeMillis() - it.time < 30_000 }
-            .maxByOrNull { it.time }
-        if (recent != null) locListener.onLocationChanged(recent)
-
-        // Fast start 2: also listen passively, so fixes requested by Maps reach us instantly
-        runCatching {
-            locationManager.requestLocationUpdates(LocationManager.PASSIVE_PROVIDER, 1000L, 0f, locListener)
-        }
-        locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, locListener)
-        ui.removeCallbacks(watchdog)
-        ui.postDelayed(watchdog, 3000)
-    }
-
-    private fun applyLock(message: String) {
-        moving = true
-        noGpsLock = message.startsWith("Waiting for GPS") || message.startsWith("GPS signal lost")
-        ui.removeCallbacks(showOverride)
-        overrideButton.visibility = View.GONE
-        if (noGpsLock) ui.postDelayed(showOverride, 5_000)    // offered after 5s with no GPS
-        lockView.text = message
-        lockView.visibility = View.VISIBLE
-        micButton.visibility = View.GONE
-        recognizer?.cancel()
-        if (customView != null) webView.webChromeClient?.onHideCustomView()
-        webView.url?.takeIf { it != "about:blank" }?.let { resumeUrl = it }
-        webView.evaluateJavascript("document.querySelectorAll('video,audio').forEach(m=>m.pause());", null)
-        // No page reload here: the opaque red overlay covers the page and blocks touches,
-        // and media is already paused. Reloading on every lock/unlock caused the white screen.
-    }
-
-    private fun releaseLock() {
-        moving = false
-        lockView.visibility = View.GONE
-        micButton.visibility = View.VISIBLE
-        ui.removeCallbacks(showOverride)
-        overrideButton.visibility = View.GONE
-        setStatus("Unlocked, page: ${webView.url ?: "none yet, loading..."}")
-        val cur = webView.url
-        if (cur == null || cur == "about:blank") webView.loadUrl(resumeUrl ?: "https://www.youtube.com/")
-    }
-
-    // ---------- Voice commands (parked only) ----------
+    // ---------- Voice commands ----------
     private val micPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) startListening()
@@ -297,9 +164,9 @@ class PlayerActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.parseColor("#E50914"))
             setPadding(48, 24, 48, 24)
-            elevation = 50f                 // below the lock overlay (100f)
-            visibility = View.GONE          // shown only once parked
-            setOnClickListener { if (!moving) startListening() }
+            elevation = 50f
+            visibility = View.VISIBLE
+            setOnClickListener { startListening() }
         }
         addContentView(
             micButton,
@@ -312,7 +179,6 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun startListening() {
-        if (moving) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) {
@@ -320,7 +186,7 @@ class PlayerActivity : AppCompatActivity() {
             return
         }
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            Toast.makeText(this, "Speech recognition not available on this phone", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Speech recognition not available on this device", Toast.LENGTH_LONG).show()
             return
         }
         recognizer?.destroy()
@@ -353,7 +219,6 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun handleCommand(said: String) {
-        if (moving) return                  // same speed lock applies to voice
         Toast.makeText(this, "Heard: $said", Toast.LENGTH_SHORT).show()
         when {
             said.startsWith("search ") || said.startsWith("play ") -> {
@@ -373,7 +238,7 @@ class PlayerActivity : AppCompatActivity() {
     private fun setStatus(text: String) {
         if (::statusView.isInitialized) {
             val size = "${window.decorView.width}x${window.decorView.height}px"
-            statusView.text = (if (moving) "LOCKED | " else "OK | ") + size + " | " + text
+            statusView.text = "OK | $size | $text"
         }
     }
 
@@ -386,7 +251,6 @@ class PlayerActivity : AppCompatActivity() {
 
     /** A real key event counts as a user gesture, so the page allows the fullscreen request. */
     private fun sendFullscreenHotkey() {
-        if (moving) return
         webView.requestFocus()
         val t = SystemClock.uptimeMillis()
         webView.dispatchKeyEvent(KeyEvent(t, t, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_F, 0))
@@ -456,7 +320,7 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             override fun onShowCustomView(view: View, callback: CustomViewCallback) {
-                if (customView != null || moving) {
+                if (customView != null) {
                     callback.onCustomViewHidden()
                     return
                 }
@@ -482,7 +346,7 @@ class PlayerActivity : AppCompatActivity() {
                 customView = null
                 customViewCallback = null
                 handle.visibility = View.VISIBLE
-                if (!moving) micButton.visibility = View.VISIBLE
+                micButton.visibility = View.VISIBLE
             }
         }
     }
@@ -531,7 +395,6 @@ class PlayerActivity : AppCompatActivity() {
     override fun onDestroy() {
         ui.removeCallbacksAndMessages(null)
         recognizer?.destroy()
-        locationManager.removeUpdates(locListener)
         topBar.removeCallbacks(hideBar)
         (webView.parent as? ViewGroup)?.removeView(webView)
         webView.destroy()
