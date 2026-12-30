@@ -54,21 +54,16 @@ class PlayerActivity : AppCompatActivity() {
     private companion object {
         const val HOME_URL = "https://www.youtube.com/"
         const val NETFLIX_URL = "https://www.netflix.com/"
+        const val PRIME_URL = "https://www.primevideo.com/"
         const val PREFS = "player"
 
-        const val LOCK_SPEED_MS = 22.22f          // ~7 km/h: lock above this (m/s)
-        const val UNLOCK_SPEED_MS = 19.44f        // ~3.6 km/h: unlock below this (m/s)
-        const val GPS_SILENCE_MS = 30_000L      // no fix for this long -> lock again
-        const val FRESH_FIX_MS = 30_000L        // a last-known fix younger than this may unlock at start
+        const val LOCK_SPEED_MS = 22.22f          // ~80 km/h: lock above this (m/s)
+        const val UNLOCK_SPEED_MS = 19.44f        // ~70 km/h: unlock below this (m/s)
+        const val FRESH_FIX_MS = 30_000L          // a last-known fix younger than this may lock/unlock at start
         const val CRASH_RECOVERY_WINDOW_MS = 60_000L
         const val MAX_LOG_LINES = 80
 
-        const val MSG_WAITING = "Waiting for GPS fix..."
-        const val MSG_MOVING = "Vehicle is moving\nVideo is locked until you park."
-        const val MSG_LOST = "GPS signal lost\nVideo is locked."
-        const val MSG_PERMISSION =
-            "Location permission needed\nAllow it in phone Settings > Apps > Car Video > Permissions."
-        const val MSG_LOCATION_OFF = "Location is turned off\nTurn it on in your phone's settings."
+        const val MSG_MOVING = "Vehicle is moving\nVideo is locked until you slow down."
     }
 
     // ---------------- Views ----------------
@@ -80,7 +75,6 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var micButton: Button
     private lateinit var logButton: Button
     private lateinit var edgeHandle: Button
-    private lateinit var overrideButton: Button
 
     // ---------------- State ----------------
     private val ui = Handler(Looper.getMainLooper())
@@ -92,11 +86,8 @@ class PlayerActivity : AppCompatActivity() {
     private var resumeUrl: String? = null
     private val logLines = ArrayDeque<String>()   // shown only in the Logs menu, never on screen
 
-    // Speed lock
-    private var moving = true                  // fail safe: locked until we know the car is parked
-    private var lastFixMs = 0L
-    private var manualParked = false           // user confirmed "parked" while there is no GPS data
-    private var noGpsLock = false              // current lock is only because GPS data is missing
+    // Speed lock (starts unlocked so the app opens normally without waiting for GPS)
+    private var moving = false
     private var askedLocationPermission = false
 
     // Safe-area margins in dp. If the head unit clips the app window (right side cut off),
@@ -144,19 +135,6 @@ class PlayerActivity : AppCompatActivity() {
     private val hideBar = Runnable { setBarVisible(false) }
     private val panelHide = Runnable { panelOpen = false; refreshPanel() }
 
-    private val showOverride = Runnable {
-        if (moving && noGpsLock) overrideButton.visibility = View.VISIBLE
-    }
-
-    // If GPS goes silent, stay safe and lock
-    private val watchdog = object : Runnable {
-        override fun run() {
-            if (!moving && !manualParked && System.currentTimeMillis() - lastFixMs > GPS_SILENCE_MS)
-                applyLock(MSG_LOST)
-            ui.postDelayed(this, 3000)
-        }
-    }
-
     private val saveProgress = object : Runnable {
         override fun run() {
             if (!moving) saveProgressNow()
@@ -167,7 +145,8 @@ class PlayerActivity : AppCompatActivity() {
     // ---------------- Permissions ----------------
     private val locationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (granted) startLocation() else applyLock(MSG_PERMISSION)
+            if (granted) startLocation()
+            else log("Location permission denied (speed lock inactive)")
         }
 
     private val micPermission =
@@ -181,9 +160,7 @@ class PlayerActivity : AppCompatActivity() {
     private val locListener = object : LocationListener {
         override fun onLocationChanged(location: Location) = handleLocation(location)
         override fun onProviderEnabled(provider: String) {}
-        override fun onProviderDisabled(provider: String) {
-            if (provider == LocationManager.GPS_PROVIDER) applyLock(MSG_LOCATION_OFF)
-        }
+        override fun onProviderDisabled(provider: String) {}
         @Deprecated("Deprecated in Java")
         override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
     }
@@ -222,6 +199,7 @@ class PlayerActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnReload).setOnClickListener { webView.reload(); setBarVisible(false) }
         findViewById<Button>(R.id.btnNetflix).setOnClickListener { loadPage(NETFLIX_URL); setBarVisible(false) }
         findViewById<Button>(R.id.btnYoutube).setOnClickListener { loadPage(HOME_URL); setBarVisible(false) }
+        findViewById<Button>(R.id.btnPrime).setOnClickListener { loadPage(PRIME_URL); setBarVisible(false) }
         findViewById<Button>(R.id.btnFull).setOnClickListener {
             setBarVisible(false)
             sendFullscreenHotkey()
@@ -236,21 +214,19 @@ class PlayerActivity : AppCompatActivity() {
             override fun handleOnBackPressed() = goBack()
         })
 
-        // Nothing loads until the car is confirmed parked
+        // Open normally right away without waiting for GPS; speed lock triggers above 80 km/h
         val lastUrl = savedInstanceState?.getString("url")
             ?: getSharedPreferences(PREFS, MODE_PRIVATE).getString("url", null)
         resumeUrl = withSavedPosition(lastUrl) ?: HOME_URL
-        applyLock(MSG_WAITING)
+        releaseLock()
     }
 
     override fun onStart() {
         super.onStart()
         webView.onResume()
         webView.resumeTimers()
-        // Coming back after a while: treat the car as moving until a fresh fix says otherwise
-        if (!moving && !manualParked) applyLock(MSG_WAITING)
         startLocation()
-        resumeIfWasPlaying()                     // plays again only if it was playing, and only when parked
+        resumeIfWasPlaying()                     // plays again only if it was playing, and only when under speed limit
         ui.removeCallbacks(saveProgress)
         ui.postDelayed(saveProgress, 5000)
     }
@@ -282,13 +258,11 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     // =====================================================================
-    // Speed lock
+    // Speed lock (70 km/h unlock, 80 km/h lock, no waiting-for-GPS screen)
     // =====================================================================
     private fun handleLocation(loc: Location) {
-        // Network/passive fixes often have no speed: don't trust them to unlock
+        // Network/passive fixes often have no speed: don't trust them
         if (!loc.hasSpeed() && loc.provider != LocationManager.GPS_PROVIDER) return
-        lastFixMs = System.currentTimeMillis()
-        manualParked = false
         val speed = if (loc.hasSpeed()) loc.speed else 0f
         if (!moving && speed > LOCK_SPEED_MS) applyLock(MSG_MOVING)
         else if (moving && speed < UNLOCK_SPEED_MS) releaseLock()
@@ -299,18 +273,15 @@ class PlayerActivity : AppCompatActivity() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
             != PackageManager.PERMISSION_GRANTED
         ) {
-            applyLock(MSG_PERMISSION)
-            if (!askedLocationPermission) {          // ask once per launch, never nag
+            if (!askedLocationPermission) {          // ask once per launch, never nag or lock screen
                 askedLocationPermission = true
                 locationPermission.launch(Manifest.permission.ACCESS_FINE_LOCATION)
             }
             return
         }
 
-        if (!isGpsEnabled()) {
-            applyLock(MSG_LOCATION_OFF)
-        } else {
-            // Fast start: reuse a fresh fix (e.g. from another app) if it shows we are parked
+        if (isGpsEnabled()) {
+            // Fast check: reuse a fresh fix (e.g. from another app) if speed is already > 80 km/h
             val recent = listOf(LocationManager.GPS_PROVIDER, LocationManager.PASSIVE_PROVIDER)
                 .mapNotNull { runCatching { locationManager.getLastKnownLocation(it) }.getOrNull() }
                 .filter { it.hasSpeed() && System.currentTimeMillis() - it.time < FRESH_FIX_MS }
@@ -325,13 +296,9 @@ class PlayerActivity : AppCompatActivity() {
         runCatching {
             locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, locListener)
         }.onFailure { log("GPS updates failed: ${it.message}") }
-
-        ui.removeCallbacks(watchdog)
-        ui.postDelayed(watchdog, 3000)
     }
 
     private fun stopLocation() {
-        ui.removeCallbacks(watchdog)
         runCatching { locationManager.removeUpdates(locListener) }
     }
 
@@ -340,12 +307,6 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun applyLock(message: String) {
         moving = true
-        // The "I'm parked" button is offered only when GPS data is missing, never when permission is
-        // refused or location is switched off, otherwise the lock could be dodged by turning GPS off
-        noGpsLock = message == MSG_WAITING || message == MSG_LOST
-        ui.removeCallbacks(showOverride)
-        overrideButton.visibility = View.GONE
-        if (noGpsLock) ui.postDelayed(showOverride, 5_000)
         lockView.text = message
         lockView.visibility = View.VISIBLE
         refreshPanel()
@@ -353,16 +314,12 @@ class PlayerActivity : AppCompatActivity() {
         if (customView != null) webView.webChromeClient?.onHideCustomView()
         webView.url?.takeIf { it != "about:blank" }?.let { resumeUrl = it }
         webView.evaluateJavascript(pauseJs, null)
-        // No page reload: the opaque red overlay covers the page and blocks touches,
-        // and media is paused. Reloading on every lock/unlock caused a white screen.
     }
 
     private fun releaseLock() {
         moving = false
         lockView.visibility = View.GONE
         refreshPanel()
-        ui.removeCallbacks(showOverride)
-        overrideButton.visibility = View.GONE
         log("Unlocked, page: ${webView.url ?: "none yet, loading..."}")
         val cur = webView.url
         if (cur == null || cur == "about:blank") webView.loadUrl(resumeUrl ?: HOME_URL)
@@ -381,12 +338,12 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun resumeIfWasPlaying() {
-        if (moving) return                       // never resume while the car is moving
+        if (moving) return                       // never resume while the car is moving > 80 km/h
         ui.postDelayed({ if (!moving) webView.evaluateJavascript(resumeJs, null) }, 300)
     }
 
     // =====================================================================
-    // Overlays: lock screen, side panel, "I'm parked" button
+    // Overlays: lock screen, side panel
     // =====================================================================
     private fun setupLockOverlay() {
         lockView = TextView(this).apply {
@@ -397,6 +354,7 @@ class PlayerActivity : AppCompatActivity() {
             setPadding(48, 48, 48, 48)
             isClickable = true            // swallows every touch while locked
             elevation = 100f
+            visibility = View.GONE
         }
         addContentView(
             lockView,
@@ -441,28 +399,6 @@ class PlayerActivity : AppCompatActivity() {
                 Gravity.END or Gravity.CENTER_VERTICAL
             )
         )
-
-        overrideButton = Button(this).apply {
-            text = "I'm parked - continue"
-            textSize = 22f
-            setTextColor(Color.parseColor("#B00020"))
-            setBackgroundColor(Color.WHITE)
-            setPadding(64, 32, 64, 32)
-            elevation = 150f                // above the lock overlay (100f)
-            visibility = View.GONE
-            setOnClickListener {
-                manualParked = true         // valid only until the next real GPS fix
-                releaseLock()
-            }
-        }
-        addContentView(
-            overrideButton,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            ).apply { setMargins(0, 0, 0, 96) }
-        )
     }
 
     private fun refreshPanel() {
@@ -506,7 +442,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     // =====================================================================
-    // Voice commands (parked only)
+    // Voice commands (under 80 km/h only)
     // =====================================================================
     private fun setupMic() {
         micButton = Button(this).apply {
@@ -516,7 +452,7 @@ class PlayerActivity : AppCompatActivity() {
             setBackgroundColor(Color.parseColor("#E50914"))
             setPadding(48, 24, 48, 24)
             elevation = 50f                 // below the lock overlay (100f)
-            visibility = View.GONE          // shown only when the side panel is open and the car is parked
+            visibility = View.GONE          // shown only when the side panel is open and unlocked
             setOnClickListener { if (!moving) startListening() }
         }
         addContentView(
@@ -587,10 +523,11 @@ class PlayerActivity : AppCompatActivity() {
             }
             "netflix" in said -> loadPage(NETFLIX_URL)
             "youtube" in said -> loadPage(HOME_URL)
+            "prime" in said -> loadPage(PRIME_URL)
             "back" in said -> goBack()
             "reload" in said || "refresh" in said -> webView.reload()
             "full" in said -> sendFullscreenHotkey()
-            else -> Toast.makeText(this, "Try: YouTube, Netflix, search ..., back, fullscreen", Toast.LENGTH_LONG).show()
+            else -> Toast.makeText(this, "Try: YouTube, Netflix, Prime, search ..., back, fullscreen", Toast.LENGTH_LONG).show()
         }
     }
 
