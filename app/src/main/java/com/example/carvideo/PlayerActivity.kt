@@ -152,11 +152,14 @@ class PlayerActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnYoutube).setOnClickListener {
             webView.loadUrl("https://www.youtube.com/"); setBarVisible(false)
         }
+
+        findViewById<Button>(R.id.btnPrime).setOnClickListener {
+            webView.loadUrl("https://www.primevideo.com/"); setBarVisible(false)
+        }
         findViewById<Button>(R.id.btnFull).setOnClickListener {
             setBarVisible(false)
             sendFullscreenHotkey()
         }
-
         findViewById<TextView>(R.id.drmInfo).text = widevineInfo()
         setupWebView()
         setupLockOverlay()
