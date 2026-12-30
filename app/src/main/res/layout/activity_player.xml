@@ -30,6 +30,8 @@
             android:layout_height="match_parent" android:text="Netflix" />
         <Button android:id="@+id/btnYoutube" android:layout_width="wrap_content"
             android:layout_height="match_parent" android:text="YouTube" />
+        <Button android:id="@+id/btnPrime" android:layout_width="wrap_content"
+            android:layout_height="match_parent" android:text="Prime" />
         <Button android:id="@+id/btnFull" android:layout_width="wrap_content"
             android:layout_height="match_parent" android:text="Full" />
 
